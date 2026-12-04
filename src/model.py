@@ -31,6 +31,7 @@ from metrics import ModelEvaluator
 from paths import resolve_path, get_model_path
 from mixed_res_config import DEFAULT_MIXED_RES_CONFIG
 import experiment_tracker
+import splits
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -64,7 +65,8 @@ MIN_IMAGES_PER_CLASS = 5
 def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
           use_mixed_res=False, mixed_res_config=None, fusion_technique='enhanced_red',
           fusion_alpha=0.5, degrade_gsd=False, use_class_weights=False, seed=42,
-          fine_tune=False, fine_tune_epochs=10):
+          fine_tune=False, fine_tune_epochs=10, split_file=splits.DEFAULT_SPLIT_FILE,
+          resplit=False, random_split=False):
     """
     Train a CNN ResNet50 model to classify images as fire, smoke or neither.
 
@@ -80,12 +82,17 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
         degrade_gsd (bool): Whether to degrade imagery to CubeSat GSD (~85m from 10m).
         use_class_weights (bool): Whether to use balanced class weights during training.
         seed (int): Seed for training randomness (weight init, shuffling, augmentation),
-            so the same settings reproduce the same model. The train/test split
-            always uses a fixed seed so every run is tested on the same images.
+            so the same settings reproduce the same model. It does not change the
+            train/validation/test split, so every run is tested on the same images.
         fine_tune (bool): After training the head, unfreeze the last ResNet50 block
             (conv5) and keep training at a lower learning rate. The fine-tuned weights
             are only kept if they improve validation loss.
         fine_tune_epochs (int): Maximum number of epochs for the fine-tuning phase.
+        split_file (str): JSON file holding the frozen train/validation/test split,
+            relative to the project root. Created on the first run (see splits.py).
+        resplit (bool): Rebuild split_file from the current data.
+        random_split (bool): Use the old random split instead (not grouped by
+            place, not saved), e.g. to compare with runs made before splits.py.
 
     Returns:
         str: Experiment ID for this training run
@@ -140,15 +147,30 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
     y = np.array([CLASS_NAMES.index(label) for label in y])
     X = np.array(X)
 
-    # Three-way stratified split with a fixed seed (same images every run):
+    # Three-way split:
     #   train      - fits the model
     #   validation - early stopping, learning-rate drops and the keep/revert
     #                fine-tuning decision
     #   test       - only touched once at the end, so its score is unbiased
-    X_rest, X_test, y_rest, y_test, sources_rest, sources_test = train_test_split(
-        X, y, sources, test_size=TEST_SIZE, random_state=42, stratify=y)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_rest, y_rest, test_size=VAL_SIZE / (1 - TEST_SIZE), random_state=42, stratify=y_rest)
+    if random_split:
+        # Old behaviour: stratified random split with a fixed seed
+        X_rest, X_test, y_rest, y_test, sources_rest, sources_test = train_test_split(
+            X, y, sources, test_size=TEST_SIZE, random_state=42, stratify=y)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_rest, y_rest, test_size=VAL_SIZE / (1 - TEST_SIZE), random_state=42, stratify=y_rest)
+    else:
+        # Each place stays in one pile, and the split is saved and reused
+        fractions = {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE}
+        piles = np.array(splits.load_or_create(
+            sources, [CLASS_NAMES[i] for i in y], resolve_path(split_file),
+            fractions, resplit=resplit))
+        for pile in splits.PILES:
+            if not (piles == pile).any():
+                raise ValueError(f"The {pile} pile is empty; check {split_file}")
+        X_train, y_train = X[piles == "train"], y[piles == "train"]
+        X_val, y_val = X[piles == "val"], y[piles == "val"]
+        X_test, y_test = X[piles == "test"], y[piles == "test"]
+        sources_test = [s for s, pile in zip(sources, piles) if pile == "test"]
     logger.info(f"Split: {len(X_train)} train / {len(X_val)} validation / {len(X_test)} test")
 
     # Compute balanced class weights
@@ -360,7 +382,9 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
                 "epochs": len(accuracy),
                 "optimizer": model.optimizer.__class__.__name__.lower(),
                 "loss": model.loss,
-                "split": {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE},
+                "split": {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE,
+                          "method": "random" if random_split else "by_place_frozen",
+                          "split_file": None if random_split else split_file},
                 "seed": seed,
                 "head_learning_rate": HEAD_LEARNING_RATE,
                 "fine_tune": fine_tune_info

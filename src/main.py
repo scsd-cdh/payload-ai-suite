@@ -77,6 +77,11 @@ if __name__ == "__main__":
     parser.add_argument('--seed', required=False, type=int, default=42, help="Random seed for training, so runs are repeatable (default: 42)")
     parser.add_argument('--fine-tune', required=False, action='store_true', help="After training the head, also fine-tune the last ResNet50 block (conv5)")
     parser.add_argument('--fine-tune-epochs', required=False, type=int, default=10, help="Maximum epochs for the --fine-tune phase (default: 10)")
+    parser.add_argument('--split-file', required=False, type=str, default='splits.json',
+                        help="File recording which image is in train/validation/test; created on the first run, then reused (default: splits.json)")
+    parser.add_argument('--resplit', required=False, action='store_true', help="Rebuild --split-file from the current data")
+    parser.add_argument('--random-split', required=False, action='store_true',
+                        help="Use the old random split (not grouped by place, not saved), e.g. to compare with older runs")
     parser.add_argument("--compress-image", required=False, type=str, help="Path to the input .NEF image")
     parser.add_argument('--predict', required=False, type=str, metavar='PATH', help="Classify an image or directory of images as fire/smoke/neither")
     parser.add_argument('--onnx-model', required=False, type=str, help="Path to the ONNX model used by --predict")
@@ -91,7 +96,10 @@ if __name__ == "__main__":
                                     use_class_weights=args.use_class_weights,
                                     seed=args.seed,
                                     fine_tune=args.fine_tune,
-                                    fine_tune_epochs=args.fine_tune_epochs)
+                                    fine_tune_epochs=args.fine_tune_epochs,
+                                    split_file=args.split_file,
+                                    resplit=args.resplit,
+                                    random_split=args.random_split)
         print(f"\nTraining complete! Experiment ID: {experiment_id}")
     elif args.predict:
         if not args.onnx_model:

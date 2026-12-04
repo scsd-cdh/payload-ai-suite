@@ -148,6 +148,9 @@ uv run src/main.py [OPTIONS]
 - `--fusion-alpha FLOAT`: Alpha parameter for enhanced_red fusion, 0-1 (default: 0.5)
 - `--degrade-gsd`: Degrade imagery to CubeSat GSD (~85m from 10m Sentinel-2)
 - `--use-gcs`: Stream training data from Google Cloud Storage
+- `--split-file PATH`: File that records which image is in train/validation/test (default: `splits.json`). Created on the first run and reused afterwards; commit it so everyone trains and tests on the same images. All images of one place (same 4-character geohash prefix) stay in one pile.
+- `--resplit`: Rebuild the split file from the current data (the old one is kept as `.bak`)
+- `--random-split`: Use the old random split (not grouped by place, not saved), e.g. to compare with older runs
 
 #### Data Acquisition
 - `--nasa-firms`: Fetch data availability from NASA FIRMS API.
