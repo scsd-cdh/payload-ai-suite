@@ -247,31 +247,33 @@ def prepare_for_model(img: np.ndarray, use_nir: bool = False,
 
     Args:
         img: Decoded image (HxW, HxWx3 or HxWx4).
-        use_nir: Build a 4-channel RGB+NIR tensor instead of fusing to 3 channels.
+        use_nir: Build a 4-channel Blue, Green, Red, NIR tensor instead of fusing
+            to 3 channels. Only images with a real NIR band are accepted.
         fusion_technique: RGB-NIR fusion technique: 'enhanced_red', 'hsv', or 'none'.
         fusion_alpha: Alpha value for enhanced_red fusion.
-        source: Image path, used only in log messages.
+        source: Image path, used only in log and error messages.
 
     Returns:
         np.ndarray: float32 array of shape (224, 224, 3), or (224, 224, 4) with use_nir.
+
+    Raises:
+        ValueError: use_nir is set and the image has no NIR band.
     """
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
+    if use_nir and img.shape[2] != 4:
+        # No fake NIR: a band made from the RGB brightness adds no information and
+        # differs visibly from real NIR, so the model could use it to tell the
+        # RGB-only datasets (smoke, haze) apart from the 4-band ones.
+        raise ValueError(f"{source or 'Image'} has {img.shape[2]} band(s); 4-band mode "
+                         "(--use-nir) needs real Blue, Green, Red and NIR bands")
+
     img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
 
-    if use_nir:
-        if img.shape[2] == 3:
-            # No NIR band (RGB-only image): approximate it with the grayscale intensity
-            nir = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            # Shape (224, 224, 1)
-            nir = np.expand_dims(nir, axis=-1)
-            # Shape (224, 224, 4)
-            img = np.concatenate((img, nir), axis=-1)
-        # 4-channel images from read_image() already have NIR as the last band
-    else:
-        # RGB NIR fusion algorithm still relevant if we have 4 channels;
-        # the `use_nir` flag is solely for the AI model to take in a 4 channel input tensor
+    if not use_nir:
+        # Without use_nir, 4-channel images are fused down to 3 channels.
+        # With it, 4-channel images from read_image() keep NIR as the last band.
         try:
             img = rgb_nir_fusion(img, technique=fusion_technique, alpha=fusion_alpha)
         except Exception as e:

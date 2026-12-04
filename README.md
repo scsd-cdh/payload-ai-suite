@@ -36,7 +36,7 @@ The preprocessing pipeline now includes two advanced fusion methods to combine R
 
 These fusion techniques reduce the 4-channel input to 3 channels while retaining critical NIR information for improved fire detection.
 
-If the `--use-nir` flag is used, preprocessing will maintain the additional NIR channel for R&D purposes. Currently, this NIR data can be found in the alpha channel of the test data. In production, the input would be the raw bayer output of the multispectral camera.
+If the `--use-nir` flag is used, preprocessing keeps NIR as a separate 4th channel (Blue, Green, Red, NIR) for R&D purposes. Every image must then have a real NIR band: RGB-only images are rejected with an error, so the current smoke, haze and `image_*` files cannot be used in this mode. In production, the input would be the raw bayer output of the multispectral camera.
 
 **Note**: The `--use-nir` flag is not currently supported when using `--use-gcs` due to channel consistency requirements when streaming from Google Cloud Storage.
 

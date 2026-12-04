@@ -513,10 +513,15 @@ def predict(image_path, onnx_model, fusion_technique='enhanced_red', fusion_alph
         if img is None:
             logger.warning(f"Could not read {path}, skipping...")
             continue
-        img = preprocess.prepare_for_model(img, use_nir=use_nir,
-                                           fusion_technique=fusion_technique,
-                                           fusion_alpha=fusion_alpha,
-                                           source=path)
+        try:
+            img = preprocess.prepare_for_model(img, use_nir=use_nir,
+                                               fusion_technique=fusion_technique,
+                                               fusion_alpha=fusion_alpha,
+                                               source=path)
+        except ValueError as e:
+            # e.g. an RGB-only image given to a 4-band model: skip it, keep the rest
+            logger.warning(f"{e}, skipping...")
+            continue
         batch = np.expand_dims(img, axis=0).astype(np.float32)
 
         probabilities = session.run(None, {model_input.name: batch})[0][0]
