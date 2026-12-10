@@ -15,6 +15,7 @@ import logging
 from typing import Optional, List, Tuple, Union, Any
 from pydantic import BaseModel, Field, validator
 from mixed_res_config import DEFAULT_MIXED_RES_CONFIG
+import dataset_spec
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -183,11 +184,25 @@ IMAGE_EXTENSIONS = ('.tif', '.tiff', '.png', '.jpg', '.jpeg')
 # usual BGR, plus NIR last. All preprocessing below relies on this order.
 BAND_ORDER = ["blue", "green", "red", "nir"]
 
-# 4-band files on disk store NIR, Red, Green, Blue (the order the Sentinel-2
-# download in fetch.py asks for; the Sen2Fire converter writes the same).
+# 4-band files on disk store NIR, Red, Green, Blue (dataset_spec.STORED_BANDS,
+# used by the Sentinel-2 download and the Sen2Fire converter).
 # OpenCV decodes a 4-band file as if it were RGBA and returns BGRA, i.e.
 # Green, Red, NIR, Blue. These indices pick Blue, Green, Red, NIR out of that.
 _FOUR_BAND_TO_BAND_ORDER = [3, 0, 1, 2]
+# And the reverse for writing: stored NIR, Red, Green, Blue -> the BGRA array
+# OpenCV expects, which it saves as RGBA = NIR, Red, Green, Blue.
+_STORED_TO_OPENCV = [2, 1, 0, 3]
+
+
+def write_stored_bands(path: str, stored: np.ndarray) -> None:
+    """Write a 4-band (H, W, 4) image given in stored order (NIR, Red, Green, Blue).
+
+    Keeps the dtype (e.g. 16-bit PNG). read_image() returns it as BAND_ORDER.
+    """
+    if stored.ndim != 3 or stored.shape[2] != 4:
+        raise ValueError(f"Expected an (H, W, 4) image, got shape {stored.shape}")
+    if not cv2.imwrite(path, np.ascontiguousarray(stored[:, :, _STORED_TO_OPENCV])):
+        raise IOError(f"Could not write {path}")
 
 
 def to_band_order(img: np.ndarray) -> np.ndarray:
@@ -218,10 +233,11 @@ def is_image_file(filename):
 def image_group(filename):
     """Group name from a filename prefix, e.g. 'smoke_12.tif' -> 'smoke', 'abc.tiff' -> 'other'.
 
-    Used to report results per kind of image (smoke, haze, cloud, ...).
+    Used to report results per kind of image (smoke, haze, cloud, ...). Downloaded
+    Sentinel-2 tiles ('<geohash>' or '<geohash>_<date>') are all 'other'.
     """
     name = os.path.basename(filename).lower()
-    if "_" not in name:
+    if "_" not in name or dataset_spec.parse_tile_name(name):
         return "other"
     match = re.match(r"[a-z]+", name)
     return match.group(0) if match else "other"
@@ -482,7 +498,8 @@ def rgb_nir_fusion(image_data: np.ndarray[Any, np.dtype[np.integer[Any] | np.flo
     if technique == 'enhanced_red':
         logger.info(f"Using enhanced red fusion method with alpha={alpha}")
         blue, green, red = cv2.split(rgb)
-        enhanced_red = ((1 - alpha) * red + alpha * nir).astype(np.uint8)
+        # Blend in float and keep the input dtype (8- or 16-bit), so values never wrap
+        enhanced_red = ((1 - alpha) * red.astype(np.float32) + alpha * nir).astype(rgb.dtype)
         fused = np.stack([blue, green, enhanced_red], axis=-1)
         logger.debug(f"Enhanced red fusion complete - output shape: {fused.shape}")
 
@@ -497,11 +514,16 @@ def rgb_nir_fusion(image_data: np.ndarray[Any, np.dtype[np.integer[Any] | np.flo
 
     elif technique == 'hsv':
         logger.info("Using HSV fusion method")
+        if rgb.dtype != np.uint8:
+            # OpenCV's HSV conversion takes 8-bit or float images: scale others to 0-1
+            scale = float(np.iinfo(rgb.dtype).max) if rgb.dtype.kind in "ui" else 1.0
+            rgb = (rgb / scale).astype(np.float32)
+            nir = (nir / scale).astype(np.float32)
         hsv = cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV)
         h, s, v = cv2.split(hsv)
-        # Combine V channel with NIR
-        enhanced_v = ((v + nir) / 2).astype(np.uint8)
-        logger.warning(f"HSV merge inputs - h: {h.dtype}/{h.shape}, s: {s.dtype}/{s.shape}, enhanced_v: {enhanced_v.dtype}/{enhanced_v.shape}")
+        # Combine V channel with NIR, in float so 8-bit values do not wrap past 255
+        enhanced_v = ((v.astype(np.float32) + nir) / 2).astype(v.dtype)
+        logger.debug(f"HSV merge inputs - h: {h.dtype}/{h.shape}, s: {s.dtype}/{s.shape}, enhanced_v: {enhanced_v.dtype}/{enhanced_v.shape}")
         fused_hsv = cv2.merge([h, s, enhanced_v])
         fused = cv2.cvtColor(fused_hsv, cv2.COLOR_HSV2BGR)
         logger.debug(f"HSV fusion complete - output shape: {fused.shape}")

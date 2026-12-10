@@ -3,6 +3,7 @@
 import argparse
 import logging
 import model
+import inference
 import cloud as cloud
 from fetch import (
     nasa_firms_api,
@@ -82,6 +83,28 @@ if __name__ == "__main__":
     parser.add_argument('--resplit', required=False, action='store_true', help="Rebuild --split-file from the current data")
     parser.add_argument('--random-split', required=False, action='store_true',
                         help="Use the old random split (not grouped by place, not saved), e.g. to compare with older runs")
+    parser.add_argument('--labeled-dir', required=False, type=str, default='data/labeled',
+                        help="Folder with yes/ and no/ to train on or audit, relative to the project root (default: data/labeled)")
+    parser.add_argument('--audit-dataset', required=False, action='store_true',
+                        help="Check --labeled-dir against the reference image format, count classes and test whether the file format alone predicts the class")
+    parser.add_argument('--class-target', required=False, type=int, default=150,
+                        help="Images wanted per class, reported by --audit-dataset (default: 150)")
+    parser.add_argument('--evaluate', required=False, type=str, metavar='DIR',
+                        help="Score --onnx-model on a labeled folder (yes/ and no/) it was not trained on")
+    parser.add_argument('--time-offset-days', required=False, type=int, default=0,
+                        help="With --copernicus-query: move each capture window, e.g. -60 for the same places before the fire (candidate 'neither' tiles)")
+    parser.add_argument('--make-previews', required=False, nargs='+', metavar='TILES_DIR',
+                        help="Write viewable true-colour previews of downloaded tiles into --preview-dir, with fire/, smoke/ and neither/ folders to sort them into")
+    parser.add_argument('--add-labeled', required=False, action='store_true',
+                        help="Copy the original tile of every preview sorted in --preview-dir into --labeled-dir; tiles not in the reference format are refused")
+    parser.add_argument('--preview-dir', required=False, type=str, default='data/to_label',
+                        help="Folder for previews to sort (default: data/to_label)")
+    parser.add_argument('--tiles-dir', required=False, nargs='+',
+                        default=['data/eonet_fire_events', 'data/firms_fire_events'],
+                        help="With --add-labeled: folders holding the original downloaded tiles "
+                             "(default: data/eonet_fire_events data/firms_fire_events)")
+    parser.add_argument('--labeler', required=False, type=str, default='',
+                        help="With --add-labeled: your name, recorded in labels.csv")
     parser.add_argument("--compress-image", required=False, type=str, help="Path to the input .NEF image")
     parser.add_argument('--predict', required=False, type=str, metavar='PATH', help="Classify an image or directory of images as fire/smoke/neither")
     parser.add_argument('--onnx-model', required=False, type=str, help="Path to the ONNX model used by --predict")
@@ -99,12 +122,13 @@ if __name__ == "__main__":
                                     fine_tune_epochs=args.fine_tune_epochs,
                                     split_file=args.split_file,
                                     resplit=args.resplit,
-                                    random_split=args.random_split)
+                                    random_split=args.random_split,
+                                    labeled_dir=args.labeled_dir)
         print(f"\nTraining complete! Experiment ID: {experiment_id}")
     elif args.predict:
         if not args.onnx_model:
             parser.error("--predict requires --onnx-model")
-        results = model.predict(args.predict, args.onnx_model,
+        results = inference.predict(args.predict, args.onnx_model,
                                 fusion_technique=args.fusion_technique,
                                 fusion_alpha=args.fusion_alpha)
         print()
@@ -112,6 +136,36 @@ if __name__ == "__main__":
             print(f"{r['path']}: {r['prediction']} ({r['confidence']:.2f})")
         counts = {name: sum(r["prediction"] == name for r in results) for name in model.CLASS_NAMES}
         print(f"\n{len(results)} image(s): " + ", ".join(f"{n} {c}" for n, c in counts.items()))
+    elif args.evaluate:
+        if not args.onnx_model:
+            parser.error("--evaluate requires --onnx-model")
+        report = inference.evaluate_folder(args.evaluate, args.onnx_model)
+        print(f"\n{report['images']} image(s) scored, {report['skipped']} skipped, "
+              f"macro-F1 {report['macro_f1']:.2f}")
+        for name, c in report["per_class"].items():
+            precision = "n/a" if c["precision"] is None else f"{c['precision']:.0%}"
+            print(f"  {name:<8} {c['count']:>4} images  recall {c['recall']:.0%}  precision {precision}")
+    elif args.audit_dataset:
+        import dataset_audit
+        from paths import resolve_path
+        dataset_audit.run_audit(resolve_path(args.labeled_dir), class_target=args.class_target)
+    elif args.make_previews:
+        import labeling
+        from paths import resolve_path
+        preview_dir = resolve_path(args.preview_dir)
+        report = labeling.make_previews([resolve_path(d) for d in args.make_previews], preview_dir)
+        print(labeling.format_previews_report(report, preview_dir))
+    elif args.add_labeled:
+        import os
+        import labeling
+        from paths import resolve_path
+        tiles_dirs = [resolve_path(d) for d in args.tiles_dir if os.path.isdir(resolve_path(d))]
+        if not tiles_dirs:
+            parser.error(f"none of --tiles-dir {args.tiles_dir} exists")
+        labeled_dir = resolve_path(args.labeled_dir)
+        report = labeling.add_labeled_tiles(resolve_path(args.preview_dir), tiles_dirs,
+                                            labeled_dir, labeler=args.labeler)
+        print(labeling.format_add_report(report, labeled_dir))
     elif args.nasa_firms:
         nasa_firms_api()
     elif args.setup_auth:
@@ -121,7 +175,7 @@ if __name__ == "__main__":
     elif args.eonet_crossref:
         retrieve_eonet_cross_reference()
     elif args.copernicus_query:
-        copernicus_query(use_gcs=args.use_gcs)
+        copernicus_query(use_gcs=args.use_gcs, time_offset_days=args.time_offset_days)
     elif args.multimodal_qc:
         import mlops
         mlops.run_multimodal_qc(use_gcs=args.use_gcs, input_path=args.qc_path)

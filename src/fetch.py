@@ -3,11 +3,14 @@
 
 from pathlib import Path
 import requests
+import csv
 import json
 import time
 import os
 from mlops import GCSHandler
-from datetime import datetime
+from datetime import datetime, timezone
+import dataset_spec
+import preprocess
 from paths import resolve_path, get_eonet_dir, get_data_dir, get_firms_dir
 from enum import Enum
 
@@ -326,75 +329,105 @@ def extract_time_ranges_from_eonet(file_path=None):
         logger.error(f"Error extracting time ranges: {e}")
         return []
 
-def write_image( response, metadata, source: Source, location=None, use_gcs=False):
-    """Writes image data from an API response to a file or GCS.
+MANIFEST_PATH = "manifests/downloads.csv"
+MANIFEST_FIELDS = [
+    "file", "geohash", "lon", "lat", "event_source", "event_from", "capture_from",
+    "capture_to", "time_offset_days", "role", "sensor", "bands", "sample_type",
+    "width", "height", "format", "downloaded_at",
+]
+_EXTENSIONS = {"image/png": "png", "image/tiff": "tiff", "image/jpeg": "jpg"}
 
-    This function extracts image data (e.g., TIFF) from the response object and writes it to a file
-    or uploads it to Google Cloud Storage.
+
+def _output_extension(response, request):
+    """File extension from the response's real content type, else from the request."""
+    content_type = (getattr(response, "headers", {}) or {}).get("Content-Type", "")
+    content_type = content_type.split(";")[0].strip().lower()
+    if content_type not in _EXTENSIONS:
+        responses = request.get("output", {}).get("responses", [{}])
+        content_type = responses[0].get("format", {}).get("type", dataset_spec.MIME_TYPE)
+    return _EXTENSIONS.get(content_type, dataset_spec.FILE_FORMAT)
+
+
+def append_manifest(row, manifest_path=None):
+    """Add one downloaded tile to the manifest CSV (created with a header if missing)."""
+    path = manifest_path or resolve_path(MANIFEST_PATH)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new_file = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS)
+        if new_file:
+            writer.writeheader()
+        writer.writerow({key: row.get(key, "") for key in MANIFEST_FIELDS})
+
+
+def write_image(response, metadata, source: Source, location=None, use_gcs=False,
+                time_offset_days=0, manifest_path=None):
+    """Save a downloaded tile (locally or to GCS) and record it in the manifest.
+
+    The file is named '<geohash>_<YYYYMMDD>.<ext>' (dataset_spec.tile_name), with
+    the extension taken from the response's real content type, so captures of the
+    same place on different dates never overwrite each other.
 
     Args:
-        response (requests.Response): The response object containing the image data.
-        metadata (dict): A dictionary containing metadata about the request, such as output format,
-                         dimensions, and other relevant information.
-        location: Location object with geohash attribute
-        use_gcs (bool): Whether to upload to GCS instead of saving locally
+        response (requests.Response): The response holding the image bytes.
+        metadata (dict): The request that produced it (build_process_request).
+        source (Source): Event source (FIRMS or EONET).
+        location (Location): Where and when the event happened.
+        use_gcs (bool): Upload to GCS instead of saving locally.
+        time_offset_days (int): How far the capture window was moved from the event.
+        manifest_path (str): Manifest CSV; defaults to MANIFEST_PATH in the project.
 
     Returns:
-        None
-
-    Raises:
-        IOError: If there is an error writing the image to a file.
+        str: Where the image was written, or None if writing failed.
     """
-
-
     try:
-        # Extract the output format from metadata (default to TIFF)
-        output_format = metadata.get('output', {}).get('format', 'image/tiff').split('/')[-1]
-        # TODO: write custom logic for filename to be populated by metadata satellite type and bands
+        capture = metadata["input"]["data"][0]["dataFilter"]["timeRange"]
+        extension = _output_extension(response, metadata)
+        filename = f"{dataset_spec.tile_name(location.geohash, capture['from'])}.{extension}"
+        content_type = next((t for t, e in _EXTENSIONS.items() if e == extension), dataset_spec.MIME_TYPE)
 
         if use_gcs:
-            # Upload to GCS
-
-            try:
-                gcs = GCSHandler()
-
-                # Create GCS path
-                date_str = datetime.now().strftime('%Y%m%d')
-                gcs_path = f"raw_data/{source}/to_process/{date_str}/{location.geohash}.{output_format}"
-
-                # Get content type
-                content_type = metadata.get('output', {}).get('format', 'image/png')
-
-                # Upload bytes directly
-                success = gcs.upload_bytes(response.content, gcs_path, content_type=content_type)
-
-                if success:
-                    logger.info(f"Image successfully uploaded to gs://{gcs.bucket_name}/{gcs_path}")
-                else:
-                    logger.error(f"Failed to upload image to GCS")
-
-            except Exception as e:
-                logger.error(f"GCS upload failed: {str(e)}")
-                # Don't fall back to local save - fail explicitly
-                raise
+            gcs = GCSHandler()
+            date_str = datetime.now().strftime('%Y%m%d')
+            destination = f"raw_data/{source}/to_process/{date_str}/{filename}"
+            if not gcs.upload_bytes(response.content, destination, content_type=content_type):
+                raise IOError(f"GCS upload failed for {destination}")
+            logger.info(f"Image successfully uploaded to gs://{gcs.bucket_name}/{destination}")
         else:
-            # Save locally
-            if source == Source.FIRMS:
-                # For FIRMS, save to firms directory
-                directory = get_firms_dir()
-                os.makedirs(directory, exist_ok=True)
-                filename = os.path.join(directory, f"{location.geohash}.{output_format}")
-            elif source == Source.EONET:
-                directory = get_eonet_dir()
-                os.makedirs(directory, exist_ok=True)
-                filename = os.path.join(directory, f"{location.geohash}.{output_format}")
-
-            # Write the response content data to a image file
-            with open(filename, 'wb') as f:
+            directory = get_firms_dir() if source == Source.FIRMS else get_eonet_dir()
+            os.makedirs(directory, exist_ok=True)
+            destination = os.path.join(directory, filename)
+            with open(destination, 'wb') as f:
                 f.write(response.content)
-            logger.info(f"Image successfully saved to {filename}")
+            logger.info(f"Image successfully saved to {destination}")
+
+        lon, lat = location.coordinates[0], location.coordinates[1]
+        append_manifest({
+            "file": filename,
+            "geohash": location.geohash,
+            "lon": lon,
+            "lat": lat,
+            "event_source": str(source),
+            "event_from": location.time["from"],
+            "capture_from": capture["from"],
+            "capture_to": capture["to"],
+            "time_offset_days": time_offset_days,
+            # 'event' tiles are fire/smoke candidates, 'before_event' tiles 'neither'
+            # candidates; the real label comes from labelling, not from this column.
+            "role": "event" if time_offset_days == 0 else
+                    ("before_event" if time_offset_days < 0 else "after_event"),
+            "sensor": dataset_spec.SENSOR,
+            "bands": "|".join(dataset_spec.STORED_BANDS),
+            "sample_type": dataset_spec.SAMPLE_TYPE,
+            "width": metadata["output"]["width"],
+            "height": metadata["output"]["height"],
+            "format": extension,
+            "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }, manifest_path)
+        return destination
     except Exception as e:
         logger.error(f"Error writing image: {e}")
+        return None
 
 def convert_coords_to_bbox(longitude, latitude, buffer_distance=5000):
     wgs84 = Proj(proj="latlong", datum="WGS84")
@@ -423,15 +456,72 @@ def convert_coords_to_bbox(longitude, latitude, buffer_distance=5000):
 
 class Location:
     def __init__(self, coordinates, time, geohash=None, bbox=None):
+        # coordinates are [lon, lat], as in GeoJSON (EONET) and extract_firms_data
         self.coordinates = coordinates
         self.time = time
         logger.debug(f"Location time: {self.time}")
         self.geohash = self.create_geohash(coordinates)
-        self.bbox = convert_coords_to_bbox(coordinates[0], coordinates[1])
+        self.bbox = convert_coords_to_bbox(coordinates[0], coordinates[1],
+                                           buffer_distance=dataset_spec.TILE_HALF_WIDTH_M)
         logger.debug(f"Location bbox: {self.bbox}")
     def create_geohash(self, coordinates):
-        geohash = pgh.encode(latitude=coordinates[0], longitude=coordinates[1])
-        return geohash
+        # Latitude is coordinates[1]. Passing the longitude as latitude clamped every
+        # place beyond +/-90 degrees longitude, so different fires could share a name.
+        lon, lat = coordinates[0], coordinates[1]
+        return pgh.encode(latitude=lat, longitude=lon,
+                          precision=dataset_spec.GEOHASH_LENGTH)
+
+
+def shift_time_range(time_range, days):
+    """Move a {"from", "to"} capture window by a number of days (negative = earlier)."""
+    if not days:
+        return dict(time_range)
+    shift = pd.Timedelta(days=days)
+    fmt = '%Y-%m-%dT%H:%M:%SZ'
+    return {key: (pd.to_datetime(time_range[key]) + shift).strftime(fmt) for key in ("from", "to")}
+
+
+def build_process_request(location, time_offset_days=0):
+    """Sentinel Hub Process API request for one tile in the reference format (dataset_spec).
+
+    Args:
+        location (Location): Where and when the event happened.
+        time_offset_days (int): Move the capture window, e.g. -60 for the same
+            place two months before the event (candidate 'neither' images).
+
+    Returns:
+        dict: The request body.
+    """
+    bands = list(dataset_spec.STORED_BANDS)
+    evalscript = f"""
+//VERSION=3
+function setup() {{
+  return {{
+    input: [{{bands: {json.dumps(bands)}, units: "DN"}}],
+    output: {{bands: {len(bands)}, sampleType: "{dataset_spec.SAMPLE_TYPE}"}}
+  }};
+}}
+
+function evaluatePixel(sample) {{
+  return [{", ".join(f"sample.{band}" for band in bands)}];
+}}
+"""
+    time_range = shift_time_range(location.time, time_offset_days)
+    return {
+        "input": {
+            "bounds": {"bbox": location.bbox['bbox']},
+            "data": [{
+                "type": dataset_spec.SENSOR,
+                "dataFilter": {"timeRange": {"from": time_range["from"], "to": time_range["to"]}},
+            }],
+        },
+        "output": {
+            "width": dataset_spec.TILE_PIXELS,
+            "height": dataset_spec.TILE_PIXELS,
+            "responses": [{"identifier": "default", "format": {"type": dataset_spec.MIME_TYPE}}],
+        },
+        "evalscript": evalscript,
+    }
 
 def extract_firms_data(file_path=None):
     """Extracts both time ranges and coordinates from the FIRMS data.
@@ -557,35 +647,34 @@ def validate_query(target, auth):
     response = requests.post(url, json=data, headers=auth)
     logger.debug(f"Response content: {response.content}")
 
-def copernicus_query(use_gcs=False, amount=135):
-    """Queries Sentinel-2 and Sentinel-1 data from the Copernicus Data Space Ecosystem.
+def copernicus_query(use_gcs=False, amount=135, time_offset_days=0):
+    """Download Sentinel-2 tiles at FIRMS and EONET fire events, in the reference format.
 
-    This function uses an inline evaluation script to process Sentinel-2 bands of interest
-    and retrieves data for a specified bounding box and time range. If the option is used, the data is uploaded to GCS.
-
-    Sentinel-2 bands of interest
-    B02: Blue
-    B03: Green
-    B04: Red
-    B08: Visible and Near Infared (VNIR)
-
-    Sentinel-3 bands of interest
+    Every tile is built by build_process_request (bands, size and bit depth from
+    dataset_spec), saved as '<geohash>_<YYYYMMDD>.png' and recorded in the
+    manifest (manifests/downloads.csv). Labels are not set here: tiles go to
+    the events folders (or GCS raw_data/) to be labelled.
 
     Args:
         use_gcs (bool): Whether to upload images to GCS instead of saving locally
         amount (int): Total number of locations to process (default 135)
+        time_offset_days (int): Move each capture window, e.g. -60 to get the same
+            places two months before the fire as candidate 'neither' images. Each
+            offset keeps its own progress ledger, so it visits the same locations
+            as the offset-0 run.
 
     Returns:
         None
     """
-    # Need a valid eval script, specified bands, specified data range
     ACCESS_TOKEN = setup_auth()
     headers={f"Authorization" : f"Bearer {ACCESS_TOKEN}"}
     locations = {}
 
-
-    # Initialize progress tracker
-    progress_tracker = ProgressTracker()
+    # One ledger per offset: an offset run starts from the same first location
+    ledger = None
+    if time_offset_days:
+        ledger = resolve_path(f"progress_counter/locations_ledger_offset{time_offset_days:+d}d.json")
+    progress_tracker = ProgressTracker(ledger)
 
     # Create locations from FIRMS data
     try:
@@ -607,72 +696,21 @@ def copernicus_query(use_gcs=False, amount=135):
         logger.warning(f"No locations were created. Something went terribly wrong.")
         return
 
-    # Example code how to query copernicus sentiel 2 data and do explcit image processing evals with inline script.
-    sensor = "sentinel-2-l2a"
-
+    url = "https://sh.dataspace.copernicus.eu/api/v1/process"
     for source, locations in locations.items():
         for location in locations:
-            # Update progress for this specific location
             try:
-                # Bands are stored as NIR, Red, Green, Blue. preprocess.read_image()
-                # depends on this order: change both together.
-                evalscript = """
-                //VERSION=3
-                function setup() {
-                return {
-                        input: [ "B08", "B04", "B03", "B02"],
-                        output: {
-                        bands: 4
-                        },
-
-                    };
-                }
-
-                function evaluatePixel(sample) {
-                return [2.5 * sample.B08, 2.5 * sample.B04, 2.5 * sample.B03, 2.5 * sample.B02];
-                }
-                """
-
-
-                request = {
-                    "input": {
-                        "bounds": {
-                            # "properties": {"crs": "http://www.opengis.net/def/crs/EPSG/0/32633"},
-                            # "bbox": [13, 45, 14, 46],
-                            "bbox": location.bbox['bbox']
-
-                        },
-                        "data": [
-                            {
-                                "type": sensor,
-                                "dataFilter": {
-                                    "timeRange": {
-                                        "from": location.time["from"],
-                                        "to": location.time["to"],
-                                    }
-                                },
-                            }
-                        ],
-                    },
-                    "output": {
-                        "width": 512,
-                        "height": 512,
-                        "format": "image/tiff"
-                    },
-                    "evalscript": evalscript,
-                }
-                url = "https://sh.dataspace.copernicus.eu/api/v1/process"
+                request = build_process_request(location, time_offset_days)
                 response = requests.post(url, json=request, headers=headers)
 
-                if response.status_code == 200:
-                    write_image(response, metadata=request, location=location, use_gcs=use_gcs, source=source)
-                    # Mark location as completed
+                if response.status_code == 200 and write_image(
+                        response, metadata=request, location=location, use_gcs=use_gcs,
+                        source=source, time_offset_days=time_offset_days):
                     progress_tracker.update_event_progress(location.geohash, location_index=0, status="completed")
                     logger.info(f"Completed location {location.geohash}")
                 else:
-                    # Mark location as failed
                     progress_tracker.update_event_progress(location.geohash, location_index=0, status="failed")
-                    logger.error(f"{response.status_code}: error in request for {location.geohash}, outputting content for debugging {response.content}")
+                    logger.error(f"{response.status_code}: error in request for {location.geohash}, outputting content for debugging {response.content[:500]}")
             except Exception as e:
                 # Mark location as failed on any exception
                 progress_tracker.update_event_progress(location.geohash, location_index=0, status="failed")
@@ -809,16 +847,22 @@ def convert_sen2fire_labeled(root_dir=None, output_dir=None, use_nir=False):
                 assert img_crop.shape[0] == 512 and img_crop.shape[1] == 512, \
                     f"Unexpected image shape: {img_crop.shape}"# error
 
-                # Normalize to 0–255 for transferring into numpy img
-                img_min, img_max = img_crop.min(), img_crop.max()
-                logger.debug(f"Image value range before normalization: min={img_min}, max={img_max}")
-
-                img_norm = (img_crop / img_crop.max()) * 255 # img content comes from img_norm array
-                img_norm = img_norm.astype(np.uint8) # image pixel values
-                logger.debug(f"After normalization: min={img_norm.min()}, max={img_norm.max()}")
-
                 out_file = os.path.join(output_dir, final_label, f"{scene}_{fname.replace('.npz', '.png')}") # goes into the dataset based on yes or no
-                Image.fromarray(img_norm).save(out_file) # saves as a real PNG file
+
+                if use_nir:
+                    # Reference format (dataset_spec): raw values in 16 bits, no
+                    # per-tile stretching, so tiles stay comparable with the
+                    # Sentinel-2 download. Reflectance stored as 0-1 floats is
+                    # scaled to the 0-10000 digital numbers the download uses.
+                    raw = img_crop.astype(np.float64)
+                    if raw.max() <= 1.5:
+                        raw = raw * 10000
+                    stored = np.clip(np.rint(raw), 0, 65535).astype(np.uint16)
+                    preprocess.write_stored_bands(out_file, stored)
+                else:
+                    # RGB only (not the reference format): 8-bit, stretched per tile
+                    img_norm = (img_crop / img_crop.max()) * 255
+                    Image.fromarray(img_norm.astype(np.uint8)).save(out_file)
                 logger.info(f"Saved: {out_file}")
 
             except Exception as e: # logging errors

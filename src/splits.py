@@ -18,10 +18,11 @@ import json
 import logging
 import os
 import random
-import re
 import shutil
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+
+import dataset_spec
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,6 @@ SPLIT_SEED = 42
 # 39 x 20 km, wider than one 10 km download tile, so overlapping and
 # neighbouring tiles of the same fire usually share it.
 LOCATION_PREFIX = 4
-_GEOHASH_NAME = re.compile(r"^[0-9bcdefghjkmnpqrstuvwxyz]{12}$")
 
 
 def file_key(path):
@@ -46,10 +46,16 @@ def file_key(path):
 
 
 def group_key(path):
-    """Group of an image: its place for geohash-named tiles, otherwise the file itself."""
-    name = os.path.splitext(os.path.basename(path))[0].lower()
-    if _GEOHASH_NAME.match(name):
-        return f"place:{name[:LOCATION_PREFIX]}"
+    """Group of an image: its place for geohash-named tiles, otherwise the file itself.
+
+    Tiles named '<geohash>' and '<geohash>_<date>' (dataset_spec.tile_name) of
+    the same place share a group, so captures of one place on different dates
+    (e.g. during and before a fire) always land in the same pile. So do
+    labelled smoke tiles named 'smoke_<geohash>_<date>'.
+    """
+    geohash = dataset_spec.place_geohash(path)
+    if geohash:
+        return f"place:{geohash[:LOCATION_PREFIX]}"
     return f"file:{file_key(path)}"
 
 
