@@ -14,8 +14,6 @@ TODO:
 """
 
 import os
-import json
-import cv2
 import tensorflow as tf
 import keras
 import preprocess as preprocess
@@ -32,21 +30,15 @@ from metrics import ModelEvaluator
 from paths import resolve_path, get_model_path
 from mixed_res_config import DEFAULT_MIXED_RES_CONFIG
 import experiment_tracker
+import splits
+import dataset_audit
+from labeled_data import DATA_SOURCES, DEFAULT_LABELED_DIR
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Model output order: softmax index i is the probability of CLASS_NAMES[i].
 CLASS_NAMES = ["fire", "smoke", "neither"]
-
-# Where each class comes from: (labeled subfolder, include glob, exclude globs, class).
-# labeled/yes holds both fire images and smoke_* images; labeled/no holds
-# no-fire images, including haze_* (hazy but no smoke), which are all 'neither'.
-DATA_SOURCES = [
-    ("labeled/yes", None, ["smoke_*", "haze_*"], "fire"),
-    ("labeled/yes", "smoke_*", None, "smoke"),
-    ("labeled/no", None, None, "neither"),
-]
 
 # Learning rates: the head trains at HEAD_LEARNING_RATE; fine-tuning the pretrained
 # block uses a 10x smaller rate so the ImageNet features are adjusted, not overwritten.
@@ -65,7 +57,8 @@ MIN_IMAGES_PER_CLASS = 5
 def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
           use_mixed_res=False, mixed_res_config=None, fusion_technique='enhanced_red',
           fusion_alpha=0.5, degrade_gsd=False, use_class_weights=False, seed=42,
-          fine_tune=False, fine_tune_epochs=10):
+          fine_tune=False, fine_tune_epochs=10, split_file=splits.DEFAULT_SPLIT_FILE,
+          resplit=False, random_split=False, labeled_dir=DEFAULT_LABELED_DIR):
     """
     Train a CNN ResNet50 model to classify images as fire, smoke or neither.
 
@@ -81,12 +74,19 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
         degrade_gsd (bool): Whether to degrade imagery to CubeSat GSD (~85m from 10m).
         use_class_weights (bool): Whether to use balanced class weights during training.
         seed (int): Seed for training randomness (weight init, shuffling, augmentation),
-            so the same settings reproduce the same model. The train/test split
-            always uses a fixed seed so every run is tested on the same images.
+            so the same settings reproduce the same model. It does not change the
+            train/validation/test split, so every run is tested on the same images.
         fine_tune (bool): After training the head, unfreeze the last ResNet50 block
             (conv5) and keep training at a lower learning rate. The fine-tuned weights
             are only kept if they improve validation loss.
         fine_tune_epochs (int): Maximum number of epochs for the fine-tuning phase.
+        split_file (str): JSON file holding the frozen train/validation/test split,
+            relative to the project root. Created on the first run (see splits.py).
+        resplit (bool): Rebuild split_file from the current data.
+        random_split (bool): Use the old random split instead (not grouped by
+            place, not saved), e.g. to compare with runs made before splits.py.
+        labeled_dir (str): Folder with yes/ and no/ subfolders to train on,
+            relative to the project root (on GCS: its last part, e.g. 'labeled').
 
     Returns:
         str: Experiment ID for this training run
@@ -112,7 +112,10 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
         gcs = GCSHandler() if use_gcs else None
 
         for subdir, pattern, exclude, label in DATA_SOURCES:
-            path = subdir if use_gcs else resolve_path(f"data/{subdir}")
+            if use_gcs:
+                path = f"{os.path.basename(labeled_dir.rstrip('/'))}/{subdir}"
+            else:
+                path = os.path.join(resolve_path(labeled_dir), subdir)
             X, y = preprocess.populate(X, y, path, label, use_nir=use_nir,
                           gcs_handler=gcs,
                           use_mixed_res=use_mixed_res,
@@ -137,19 +140,49 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
                          f"(need at least {MIN_IMAGES_PER_CLASS} each to split into "
                          f"train/validation/test, got {class_counts})")
 
+    # Can the file format alone (size, bands, bit depth, file type) tell the classes
+    # apart? Then the model can learn the format instead of fire or smoke.
+    if use_gcs:
+        format_check = {"skipped": "not run on GCS data"}
+    else:
+        format_check = dataset_audit.shortcut_check(list(zip(sources, y)))
+    if format_check.get("shortcut"):
+        logger.warning(
+            "SHORTCUT: the file format alone predicts the class (macro-F1 "
+            f"{format_check['format_only_macro_f1']:.2f} vs {format_check['always_majority_macro_f1']:.2f}, "
+            f"recall {format_check['format_only_recall']}). This run can learn the file type "
+            "instead of fire or smoke; run --audit-dataset for details.")
+    else:
+        logger.info(f"Format shortcut test: {format_check}")
+
     # Explicit label -> index mapping so output order always matches CLASS_NAMES
     y = np.array([CLASS_NAMES.index(label) for label in y])
     X = np.array(X)
 
-    # Three-way stratified split with a fixed seed (same images every run):
+    # Three-way split:
     #   train      - fits the model
     #   validation - early stopping, learning-rate drops and the keep/revert
     #                fine-tuning decision
     #   test       - only touched once at the end, so its score is unbiased
-    X_rest, X_test, y_rest, y_test, sources_rest, sources_test = train_test_split(
-        X, y, sources, test_size=TEST_SIZE, random_state=42, stratify=y)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_rest, y_rest, test_size=VAL_SIZE / (1 - TEST_SIZE), random_state=42, stratify=y_rest)
+    if random_split:
+        # Old behaviour: stratified random split with a fixed seed
+        X_rest, X_test, y_rest, y_test, sources_rest, sources_test = train_test_split(
+            X, y, sources, test_size=TEST_SIZE, random_state=42, stratify=y)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_rest, y_rest, test_size=VAL_SIZE / (1 - TEST_SIZE), random_state=42, stratify=y_rest)
+    else:
+        # Each place stays in one pile, and the split is saved and reused
+        fractions = {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE}
+        piles = np.array(splits.load_or_create(
+            sources, [CLASS_NAMES[i] for i in y], resolve_path(split_file),
+            fractions, resplit=resplit))
+        for pile in splits.PILES:
+            if not (piles == pile).any():
+                raise ValueError(f"The {pile} pile is empty; check {split_file}")
+        X_train, y_train = X[piles == "train"], y[piles == "train"]
+        X_val, y_val = X[piles == "val"], y[piles == "val"]
+        X_test, y_test = X[piles == "test"], y[piles == "test"]
+        sources_test = [s for s, pile in zip(sources, piles) if pile == "test"]
     logger.info(f"Split: {len(X_train)} train / {len(X_val)} validation / {len(X_test)} test")
 
     # Compute balanced class weights
@@ -344,8 +377,9 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
             experiment_id,
             {
                 "class_names": CLASS_NAMES,
+                "band_order": preprocess.BAND_ORDER,
                 "use_nir": use_nir,
-                "dataset": {"total_samples": len(X), "train_samples": len(X_train), "val_samples": len(X_val), "test_samples": len(X_test), "class_counts": class_counts, "source": "gcs" if use_gcs else "local"},
+                "dataset": {"labeled_dir": labeled_dir, "total_samples": len(X), "train_samples": len(X_train), "val_samples": len(X_val), "test_samples": len(X_test), "class_counts": class_counts, "source": "gcs" if use_gcs else "local", "format_shortcut_test": format_check},
                 "mixed_resolution": {"enabled": use_mixed_res, **(mixed_res_config if use_mixed_res else {})},
                 "rgb_nir_fusion": {"technique": fusion_technique, "alpha": fusion_alpha},
                 "gsd_degradation": degrade_gsd,
@@ -360,7 +394,9 @@ def train(validate=True, epochs=50, use_nir=False, use_gcs=False,
                 "epochs": len(accuracy),
                 "optimizer": model.optimizer.__class__.__name__.lower(),
                 "loss": model.loss,
-                "split": {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE},
+                "split": {"train": round(1 - VAL_SIZE - TEST_SIZE, 2), "val": VAL_SIZE, "test": TEST_SIZE,
+                          "method": "random" if random_split else "by_place_frozen",
+                          "split_file": None if random_split else split_file},
                 "seed": seed,
                 "head_learning_rate": HEAD_LEARNING_RATE,
                 "fine_tune": fine_tune_info
@@ -429,77 +465,3 @@ def run_inference(onnx_model=None, data_target=None):
     prediction_onnx = session.run(None, {input_name: data_target.astype(np.float32)})[0]
     logger.info(f"Prediction: {prediction_onnx}")
     return prediction_onnx
-  
-  
-
-def _load_experiment_config(onnx_model):
-    """Read the config.json saved next to an exported model, if there is one."""
-    config_path = os.path.join(os.path.dirname(os.path.abspath(onnx_model)), "config.json")
-    if not os.path.exists(config_path):
-        return {}
-    with open(config_path, "r") as f:
-        return json.load(f)
-
-
-def predict(image_path, onnx_model, fusion_technique='enhanced_red', fusion_alpha=0.5):
-    """
-    Classify one image, or every image in a directory, as fire, smoke or neither.
-
-    Uses the same preprocessing as training (preprocess.prepare_for_model). The
-    fusion settings and class names are read from the experiment's config.json
-    next to the model when available; otherwise the arguments and CLASS_NAMES
-    are used. NIR mode is inferred from the model's input channel count.
-
-    Args:
-        image_path (str): Image file or directory of images.
-        onnx_model (str): Path to the exported ONNX model.
-        fusion_technique (str): Fallback RGB-NIR fusion technique.
-        fusion_alpha (float): Fallback alpha for enhanced_red fusion.
-
-    Returns:
-        list[dict]: One result per image with path, predicted class, its
-        confidence and the probability of every class.
-    """
-    if os.path.isdir(image_path):
-        paths = sorted(
-            os.path.join(image_path, f) for f in os.listdir(image_path)
-            if preprocess.is_image_file(f)
-        )
-    else:
-        paths = [image_path]
-
-    config = _load_experiment_config(onnx_model)
-    preprocessing_config = config.get("preprocessing", {})
-    fusion = preprocessing_config.get("rgb_nir_fusion", {})
-    fusion_technique = fusion.get("technique", fusion_technique)
-    fusion_alpha = fusion.get("alpha", fusion_alpha)
-    class_names = preprocessing_config.get("class_names", CLASS_NAMES)
-
-    session = rt.InferenceSession(onnx_model, providers=rt.get_available_providers())
-    model_input = session.get_inputs()[0]
-    use_nir = model_input.shape[-1] == 4
-
-    results = []
-    for path in paths:
-        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            logger.warning(f"Could not read {path}, skipping...")
-            continue
-        img = preprocess.prepare_for_model(img, use_nir=use_nir,
-                                           fusion_technique=fusion_technique,
-                                           fusion_alpha=fusion_alpha,
-                                           source=path)
-        batch = np.expand_dims(img, axis=0).astype(np.float32)
-
-        probabilities = session.run(None, {model_input.name: batch})[0][0]
-        best = int(np.argmax(probabilities))
-        result = {
-            "path": path,
-            "prediction": class_names[best],
-            "confidence": float(probabilities[best]),
-            "probabilities": {name: float(p) for name, p in zip(class_names, probabilities)},
-        }
-        logger.info(f"{path}: {result['prediction']} ({result['confidence']:.3f})")
-        results.append(result)
-
-    return results

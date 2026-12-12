@@ -36,7 +36,7 @@ The preprocessing pipeline now includes two advanced fusion methods to combine R
 
 These fusion techniques reduce the 4-channel input to 3 channels while retaining critical NIR information for improved fire detection.
 
-If the `--use-nir` flag is used, preprocessing will maintain the additional NIR channel for R&D purposes. Currently, this NIR data can be found in the alpha channel of the test data. In production, the input would be the raw bayer output of the multispectral camera.
+If the `--use-nir` flag is used, preprocessing keeps NIR as a separate 4th channel (Blue, Green, Red, NIR) for R&D purposes. Every image must then have a real NIR band: RGB-only images are rejected with an error, so the current smoke, haze and `image_*` files cannot be used in this mode. In production, the input would be the raw bayer output of the multispectral camera.
 
 **Note**: The `--use-nir` flag is not currently supported when using `--use-gcs` due to channel consistency requirements when streaming from Google Cloud Storage.
 
@@ -59,6 +59,21 @@ A separate binary classifier (smoke vs. no smoke) is trained alongside the wildf
 - **Train**: `uv run python src/main.py --run-model --task smoke --epochs 12` (add `--use-mixed-res` for augmentation). The run writes `experiments/<id>/smoke_model_<id>.onnx`. Checkpoints go to `training_checkpoints/smoke/`.
 - **Predict**: `uv run python src/main.py --predict <image-or-dir> --onnx-model experiments/<id>/smoke_model_<id>.onnx [--threshold 0.5]`
 - **Output**: softmax over `["no_smoke", "smoke"]`. Index 1 is the smoke probability. The class order is also recorded under `class_names` in the experiment's `config.json`.
+
+# Comparable Dataset
+Fire, smoke and neither images must come from the same sensor and be stored the same way. Otherwise the model can learn the file type (size, bands, bit depth) instead of fire or smoke. The reference format is defined once in `src/dataset_spec.py`; its values are Sentinel-2 today and must be confirmed against the payload camera.
+
+- **Reference format**: Sentinel-2 L2A, bands B08, B04, B03, B02 (stored as NIR, Red, Green, Blue), 512×512 px for a 10 × 10 km tile, raw 16-bit values (surface reflectance × 10000, no gain, no clipping), saved as 16-bit PNG.
+- **Download**: `--copernicus-query` requests exactly this format, names each file `<geohash>_<YYYYMMDD>.png` and adds a row to `manifests/downloads.csv` (place, event and capture dates, offset, sensor, bands). Commit the manifest.
+- **"Neither" candidates from the same places**: `--copernicus-query --time-offset-days -60` downloads the same fire locations 60 days earlier.
+- **Labels**: a person labels the downloaded tiles by eye.
+  1. `--make-previews data/eonet_fire_events data/firms_fire_events` writes viewable true-colour JPEG previews to `data/to_label/` (the stored 16-bit tiles look black in an image viewer). Tiles with no satellite pass in the capture window are skipped.
+  2. Drag each preview into `data/to_label/fire/`, `smoke/` or `neither/`. Leave unsure, cloudy or broken ones where they are.
+  3. `--add-labeled --labeled-dir data/labeled_s2 --labeler <name>` copies each sorted preview's original tile: fire to `yes/<name>.png`, smoke to `yes/smoke_<name>.png`, neither to `no/<name>.png`. Tiles that are not in the reference format, are mostly empty, or are already labelled as another class are refused. Every added tile is logged in `labels.csv`.
+- **Training guard**: every `--run-model` runs the format-only shortcut test on the images it loaded, warns `SHORTCUT` if the file format predicts the class, and records the result in `config.json` (`dataset.format_shortcut_test`).
+- **Audit**: `--audit-dataset` checks every image against the reference format, counts each class against `--class-target`, and tests whether the file format alone (no pixels) predicts the class. A `SHORTCUT` result means the dataset lets the model cheat. The full report goes to `experiments/audits/`.
+- **Train on another folder**: `--run-model --labeled-dir data/labeled_s2 --split-file splits_s2.json`.
+- **Outside test set**: `--evaluate data/labeled --onnx-model experiments/<id>/model_<id>.onnx` scores a model on a labeled folder it was not trained on and saves the report next to the model.
 
 # File Structure
 The project is organized as follows:
@@ -148,11 +163,19 @@ uv run src/main.py [OPTIONS]
 - `--fusion-alpha FLOAT`: Alpha parameter for enhanced_red fusion, 0-1 (default: 0.5)
 - `--degrade-gsd`: Degrade imagery to CubeSat GSD (~85m from 10m Sentinel-2)
 - `--use-gcs`: Stream training data from Google Cloud Storage
+- `--split-file PATH`: File that records which image is in train/validation/test (default: `splits.json`). Created on the first run and reused afterwards; commit it so everyone trains and tests on the same images. All images of one place (same 4-character geohash prefix) stay in one pile.
+- `--resplit`: Rebuild the split file from the current data (the old one is kept as `.bak`)
+- `--random-split`: Use the old random split (not grouped by place, not saved), e.g. to compare with older runs
+- `--labeled-dir DIR`: Folder with `yes/` and `no/` to train on or audit (default: `data/labeled`)
+- `--audit-dataset`: Check `--labeled-dir` for format differences between classes and class counts (see Comparable Dataset)
+- `--class-target N`: Images wanted per class, reported by `--audit-dataset` (default: 150)
+- `--evaluate DIR`: Score `--onnx-model` on a labeled folder it was not trained on
 
 #### Data Acquisition
 - `--nasa-firms`: Fetch data availability from NASA FIRMS API.
 - `--eonet-crossref`: Fetch wildfire data from the EONET API and save it locally.
-- `--copernicus-query`: Query Sentinel-2 and Sentinel-1 data from Copernicus.
+- `--copernicus-query`: Download Sentinel-2 tiles at FIRMS/EONET fire events in the reference format (see Comparable Dataset).
+- `--time-offset-days N`: With `--copernicus-query`, move each capture window by N days (e.g. `-60` for the same places before the fire).
 - `--coordinates MIN_LON MIN_LAT MAX_LON MAX_LAT`: Specify a bounding box for the query.
 - `--time-range FROM TO`: Specify a time range for the query (e.g., `2023-01-01T00:00:00Z 2023-01-03T23:59:59Z`).
 - `--batch-download`: Download images from Flickr using Selenium.

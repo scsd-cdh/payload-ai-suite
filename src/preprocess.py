@@ -1,7 +1,7 @@
 """All image preprocessing logic and algorithms should go here
 
 Features
-- Handles both 3-channel (RGB) and 4-channel (RGB+NIR from TIFF alpha)
+- Handles both 3-channel (RGB) and 4-channel (RGB+NIR) images; see read_image() for band order
 - Supports streaming images directly from Google Cloud Storage
 - Includes mixed resolution operations for resolution-agnostic training
 """
@@ -15,6 +15,7 @@ import logging
 from typing import Optional, List, Tuple, Union, Any
 from pydantic import BaseModel, Field, validator
 from mixed_res_config import DEFAULT_MIXED_RES_CONFIG
+import dataset_spec
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -179,6 +180,50 @@ class FusionOutput(BaseModel):
 
 IMAGE_EXTENSIONS = ('.tif', '.tiff', '.png', '.jpg', '.jpeg')
 
+# Band order of every image after read_image()/stream_image_from_gcs(): OpenCV's
+# usual BGR, plus NIR last. All preprocessing below relies on this order.
+BAND_ORDER = ["blue", "green", "red", "nir"]
+
+# 4-band files on disk store NIR, Red, Green, Blue (dataset_spec.STORED_BANDS,
+# used by the Sentinel-2 download and the Sen2Fire converter).
+# OpenCV decodes a 4-band file as if it were RGBA and returns BGRA, i.e.
+# Green, Red, NIR, Blue. These indices pick Blue, Green, Red, NIR out of that.
+_FOUR_BAND_TO_BAND_ORDER = [3, 0, 1, 2]
+# And the reverse for writing: stored NIR, Red, Green, Blue -> the BGRA array
+# OpenCV expects, which it saves as RGBA = NIR, Red, Green, Blue.
+_STORED_TO_OPENCV = [2, 1, 0, 3]
+
+
+def write_stored_bands(path: str, stored: np.ndarray) -> None:
+    """Write a 4-band (H, W, 4) image given in stored order (NIR, Red, Green, Blue).
+
+    Keeps the dtype (e.g. 16-bit PNG). read_image() returns it as BAND_ORDER.
+    """
+    if stored.ndim != 3 or stored.shape[2] != 4:
+        raise ValueError(f"Expected an (H, W, 4) image, got shape {stored.shape}")
+    if not cv2.imwrite(path, np.ascontiguousarray(stored[:, :, _STORED_TO_OPENCV])):
+        raise IOError(f"Could not write {path}")
+
+
+def to_band_order(img: np.ndarray) -> np.ndarray:
+    """Reorder an image decoded by OpenCV into BAND_ORDER.
+
+    3-band images are already Blue, Green, Red and are returned unchanged.
+    """
+    if img.ndim == 3 and img.shape[2] == 4:
+        return img[:, :, _FOUR_BAND_TO_BAND_ORDER]
+    return img
+
+
+def read_image(path: str) -> Optional[np.ndarray]:
+    """Read an image file with its bands in BAND_ORDER, or None if unreadable.
+
+    Use this instead of cv2.imread for model input, so every image has the
+    same band order in training and in prediction.
+    """
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    return None if img is None else to_band_order(img)
+
 
 def is_image_file(filename):
     """True for supported image files. Rejects metadata such as 'x.tif:Zone.Identifier'."""
@@ -188,10 +233,11 @@ def is_image_file(filename):
 def image_group(filename):
     """Group name from a filename prefix, e.g. 'smoke_12.tif' -> 'smoke', 'abc.tiff' -> 'other'.
 
-    Used to report results per kind of image (smoke, haze, cloud, ...).
+    Used to report results per kind of image (smoke, haze, cloud, ...). Downloaded
+    Sentinel-2 tiles ('<geohash>' or '<geohash>_<date>') are all 'other'.
     """
     name = os.path.basename(filename).lower()
-    if "_" not in name:
+    if "_" not in name or dataset_spec.parse_tile_name(name):
         return "other"
     match = re.match(r"[a-z]+", name)
     return match.group(0) if match else "other"
@@ -217,31 +263,33 @@ def prepare_for_model(img: np.ndarray, use_nir: bool = False,
 
     Args:
         img: Decoded image (HxW, HxWx3 or HxWx4).
-        use_nir: Build a 4-channel RGB+NIR tensor instead of fusing to 3 channels.
+        use_nir: Build a 4-channel Blue, Green, Red, NIR tensor instead of fusing
+            to 3 channels. Only images with a real NIR band are accepted.
         fusion_technique: RGB-NIR fusion technique: 'enhanced_red', 'hsv', or 'none'.
         fusion_alpha: Alpha value for enhanced_red fusion.
-        source: Image path, used only in log messages.
+        source: Image path, used only in log and error messages.
 
     Returns:
         np.ndarray: float32 array of shape (224, 224, 3), or (224, 224, 4) with use_nir.
+
+    Raises:
+        ValueError: use_nir is set and the image has no NIR band.
     """
     if img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
+    if use_nir and img.shape[2] != 4:
+        # No fake NIR: a band made from the RGB brightness adds no information and
+        # differs visibly from real NIR, so the model could use it to tell the
+        # RGB-only datasets (smoke, haze) apart from the 4-band ones.
+        raise ValueError(f"{source or 'Image'} has {img.shape[2]} band(s); 4-band mode "
+                         "(--use-nir) needs real Blue, Green, Red and NIR bands")
+
     img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
 
-    if use_nir:
-        if img.shape[2] == 3:
-            # No NIR band (RGB-only image): approximate it with the grayscale intensity
-            nir = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            # Shape (224, 224, 1)
-            nir = np.expand_dims(nir, axis=-1)
-            # Shape (224, 224, 4)
-            img = np.concatenate((img, nir), axis=-1)
-        # 4-channel images already carry NIR in the alpha channel
-    else:
-        # RGB NIR fusion algorithm still relevant if we have 4 channels;
-        # the `use_nir` flag is solely for the AI model to take in a 4 channel input tensor
+    if not use_nir:
+        # Without use_nir, 4-channel images are fused down to 3 channels.
+        # With it, 4-channel images from read_image() keep NIR as the last band.
         try:
             img = rgb_nir_fusion(img, technique=fusion_technique, alpha=fusion_alpha)
         except Exception as e:
@@ -302,7 +350,7 @@ def populate(X_array, y_array, path, label, use_nir=False, gcs_handler=None,
                 image_bytes = gcs_handler.download_as_bytes(image_path)
                 img = stream_image_from_gcs(image_bytes) if image_bytes is not None else None
             else:
-                img = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
+                img = read_image(image_path)
             if img is None:
                 logger.warning(f"Could not read {image_path}, skipping...")
                 continue
@@ -341,13 +389,13 @@ def stream_image_from_gcs(image_bytes: bytes) -> Optional[np.ndarray]:
         image_bytes: Raw image bytes from GCS
 
     Returns:
-        Image as numpy array, or None if decoding fails
+        Image as numpy array with bands in BAND_ORDER, or None if decoding fails
     """
     try:
         nparr = np.frombuffer(image_bytes, np.uint8)
         # Use IMREAD_UNCHANGED to preserve all channels (including 4-channel TIFFs)
         img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
-        return img
+        return None if img is None else to_band_order(img)
     except Exception as e:
         logger.error(f"Failed to decode image: {str(e)}")
         return None
@@ -450,7 +498,8 @@ def rgb_nir_fusion(image_data: np.ndarray[Any, np.dtype[np.integer[Any] | np.flo
     if technique == 'enhanced_red':
         logger.info(f"Using enhanced red fusion method with alpha={alpha}")
         blue, green, red = cv2.split(rgb)
-        enhanced_red = ((1 - alpha) * red + alpha * nir).astype(np.uint8)
+        # Blend in float and keep the input dtype (8- or 16-bit), so values never wrap
+        enhanced_red = ((1 - alpha) * red.astype(np.float32) + alpha * nir).astype(rgb.dtype)
         fused = np.stack([blue, green, enhanced_red], axis=-1)
         logger.debug(f"Enhanced red fusion complete - output shape: {fused.shape}")
 
@@ -465,11 +514,16 @@ def rgb_nir_fusion(image_data: np.ndarray[Any, np.dtype[np.integer[Any] | np.flo
 
     elif technique == 'hsv':
         logger.info("Using HSV fusion method")
+        if rgb.dtype != np.uint8:
+            # OpenCV's HSV conversion takes 8-bit or float images: scale others to 0-1
+            scale = float(np.iinfo(rgb.dtype).max) if rgb.dtype.kind in "ui" else 1.0
+            rgb = (rgb / scale).astype(np.float32)
+            nir = (nir / scale).astype(np.float32)
         hsv = cv2.cvtColor(rgb, cv2.COLOR_BGR2HSV)
         h, s, v = cv2.split(hsv)
-        # Combine V channel with NIR
-        enhanced_v = ((v + nir) / 2).astype(np.uint8)
-        logger.warning(f"HSV merge inputs - h: {h.dtype}/{h.shape}, s: {s.dtype}/{s.shape}, enhanced_v: {enhanced_v.dtype}/{enhanced_v.shape}")
+        # Combine V channel with NIR, in float so 8-bit values do not wrap past 255
+        enhanced_v = ((v.astype(np.float32) + nir) / 2).astype(v.dtype)
+        logger.debug(f"HSV merge inputs - h: {h.dtype}/{h.shape}, s: {s.dtype}/{s.shape}, enhanced_v: {enhanced_v.dtype}/{enhanced_v.shape}")
         fused_hsv = cv2.merge([h, s, enhanced_v])
         fused = cv2.cvtColor(fused_hsv, cv2.COLOR_HSV2BGR)
         logger.debug(f"HSV fusion complete - output shape: {fused.shape}")
